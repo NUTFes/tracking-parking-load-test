@@ -98,15 +98,23 @@ bash scripts/stack-down.sh
 
 ## Interpreting results
 
-- **The DB connection pool is a likely first bottleneck.**
-  `services/api/app/database.py` creates its SQLAlchemy engine with no
-  explicit pool sizing, i.e. the default `QueuePool` (5 connections + 10
-  overflow = 15 max) behind a single `uvicorn` worker process — the same
-  topology the dev and E2E stacks run, and what this load test deliberately
-  doesn't change (see the comment in `docker-compose.load.yml`). Expect
-  request queueing/latency growth once concurrent in-flight DB-touching
-  requests exceed ~15; if that's the actual bottleneck you're trying to
-  measure past, that's a change to `services/api`, not this suite.
+- **The DB connection pool and keep-alive timeout were real, found-by-this-suite
+  bottlenecks — now fixed in `services/api`.** An 80-user validation run
+  produced one `RemoteDisconnected` on `GET /parking-lots`: `uvicorn`'s
+  default 5s keep-alive timeout raced against clients whose next request
+  landed just after the server had already closed an idle persistent
+  connection (routine at that concurrency, since several `HttpUser` classes
+  have `wait_time` upper bounds at or past 5s). `services/api` now sets
+  `--timeout-keep-alive 30` (see its `Dockerfile` and this suite's
+  `docker-compose.load.yml`) and makes its SQLAlchemy pool explicit and
+  larger — `db_pool_size`/`db_max_overflow` in `app/config.py`, previously
+  an implicit default of 5 + 10 overflow = 15 max behind a single `uvicorn`
+  worker, now 10 + 20 = 30 and tunable via env vars without a code change.
+  This load test still deliberately runs a single worker process, same as
+  the dev/E2E stacks (see the comment in `docker-compose.load.yml`) — if a
+  future run's bottleneck turns out to be CPU-bound single-process
+  throughput rather than connection handling, that's a bigger topology
+  change (multi-worker `uvicorn`) outside this suite's scope.
 - **Coverage here is informational, not a gate.** Unlike `services/e2e`
   (which fails below 100%), a load test's pass/fail signal is request
   failures — coverage is a side effect of running realistic traffic, useful

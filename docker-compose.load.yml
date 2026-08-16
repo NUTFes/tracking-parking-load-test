@@ -64,10 +64,14 @@ services:
     # this repo defines, production too) — the whole point of a load test is
     # to see how *that* topology behaves under concurrency, not a
     # hand-tuned one. See README.md's "Interpreting results" section.
+    # --timeout-keep-alive 30: matches services/api/Dockerfile's default —
+    # an earlier run at this exact command (uvicorn's 5s default) produced
+    # one RemoteDisconnected on GET /parking-lots, the classic idle-keepalive
+    # race under bursty concurrent traffic. See README.md.
     command: >
       sh -c "mkdir -p coverage-backend && alembic upgrade head &&
       exec coverage run --branch --source=app --data-file=coverage-backend/.coverage.load
-      -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+      -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 30"
 
 volumes:
   db-data-load:
