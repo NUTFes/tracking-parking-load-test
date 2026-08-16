@@ -1,0 +1,74 @@
+name: trapa-load
+
+# A fully standalone stack for load testing — same reasoning as
+# services/e2e/docker-compose.e2e.yml (not layered on the root compose file,
+# every container name / host port / volume namespaced trapa-load-*) so this
+# can run happily alongside both the normal dev stack and the E2E stack.
+#
+# Only db + api are here on purpose: a load test's job is to find out how
+# the API holds up under many concurrent devices/admin/manager/viewer
+# clients, not to benchmark Vite's dev server. Locust itself runs on the
+# host (see scripts/run-load-test.sh), hitting this api container's
+# published port directly.
+services:
+  db:
+    image: mysql:9.2.0
+    platform: linux/amd64
+    container_name: trapa-load-db
+    ports:
+      - "23306:3306"
+    environment:
+      MYSQL_DATABASE: tracking_parking
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_USER: trapa
+      MYSQL_PASSWORD: trapa_password
+      TZ: Asia/Tokyo
+    volumes:
+      - db-data-load:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: ../api
+    container_name: trapa-load-api
+    ports:
+      - "28000:8000"
+    environment:
+      DATABASE_URL: mysql+pymysql://trapa:trapa_password@db:3306/tracking_parking
+      DEVICE_OFFLINE_THRESHOLD_SECONDS: "120"
+      CORS_ORIGINS: http://localhost:23306
+      GOOGLE_CLIENT_ID: your-client-id.apps.googleusercontent.com
+      JWT_SECRET: load-test-secret-not-for-production
+      ACCESS_TOKEN_EXPIRE_MINUTES: "15"
+      REFRESH_TOKEN_EXPIRE_DAYS: "14"
+      COOKIE_SECURE: "false"
+      # See app/config.py — Locust signs its own throwaway Google-shaped
+      # tokens the same way services/e2e's Playwright suite does, so the API
+      # must skip real signature verification against Google.
+      GOOGLE_AUTH_TEST_MODE: "true"
+      TZ: Asia/Tokyo
+    volumes:
+      - ../api:/app
+      # Kept out of services/api/ and services/e2e/ entirely so load-test
+      # coverage artifacts never mix with either's own coverage output.
+      - ./coverage-backend:/app/coverage-backend
+    depends_on:
+      db:
+        condition: service_healthy
+    # No --reload, and deliberately no --workers override: this is the same
+    # single-uvicorn-process topology the dev/e2e stacks run (and, as far as
+    # this repo defines, production too) — the whole point of a load test is
+    # to see how *that* topology behaves under concurrency, not a
+    # hand-tuned one. See README.md's "Interpreting results" section.
+    command: >
+      sh -c "mkdir -p coverage-backend && alembic upgrade head &&
+      exec coverage run --branch --source=app --data-file=coverage-backend/.coverage.load
+      -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+volumes:
+  db-data-load:
+    name: trapa-load-db-data

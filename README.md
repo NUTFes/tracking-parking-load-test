@@ -1,0 +1,117 @@
+# load-test
+
+[Locust](https://locust.io/) load test for the Tracking-Parking API
+(`services/api`), simulating concurrent traffic from all four kinds of real
+client this system has: the edge-device fleet (heartbeats, entry/exit
+events, command acks), the public viewer (`services/web`, read-only
+polling), the manager console (`services/manager`, count adjustments), and
+the admin console (`services/admin-web`, full CRUD + auth lifecycle). See
+`locustfile.py` for the traffic mix and weighting.
+
+Runs against its own standalone `db` + `api` stack
+(`docker-compose.load.yml`), namespaced (`trapa-load-*`, ports
+23306/28000) so it can run alongside the normal dev stack and
+`services/e2e`'s stack without conflicting. Frontends aren't part of this
+stack on purpose — a load test's job here is finding out how the API holds
+up under concurrency, not benchmarking Vite's dev server.
+
+Backend code coverage is collected the same way `services/e2e` does (via
+`coverage.py` wrapping the `api` container's `uvicorn` process, flushed on
+container stop) and reported after each run — see
+[Interpreting results](#interpreting-results) for why it's informational
+here rather than a gate.
+
+## Quick start
+
+```bash
+cd services/load-test
+bash scripts/run-load-test.sh
+```
+
+This builds and starts the stack, seeds fixture data (parking lots +
+devices, plus an admin allow-list entry), runs Locust headless for 3
+minutes against it, flushes + reports backend coverage, tears the stack
+down, and prints a consolidated summary (request stats + coverage).
+Reports are left behind for later inspection:
+
+- `load-test-report/report.html` — Locust's own charts (RPS, response
+  times, failures over time)
+- `load-test-report/results_*.csv` — raw stats/failures/exceptions
+- `coverage-backend/html/index.html` — line-by-line backend coverage
+
+### Tuning load
+
+```bash
+LOCUST_USERS=200 LOCUST_SPAWN_RATE=20 LOCUST_RUN_TIME=10m bash scripts/run-load-test.sh
+```
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `LOCUST_USERS` | `60` | Total concurrent simulated users across all four classes |
+| `LOCUST_SPAWN_RATE` | `5` | Users started per second when ramping up |
+| `LOCUST_RUN_TIME` | `3m` | How long to sustain load once fully ramped |
+
+### Interactive mode
+
+To drive the load manually and watch it live (Locust's web UI), start the
+stack and seed it yourself, then run Locust without `--headless`:
+
+```bash
+bash scripts/stack-up.sh
+# once: python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+# (prefer python3.12 specifically if your `python3` resolves to a Python
+# whose ensurepip/pyexpat is broken — scripts/run-load-test.sh picks a
+# working interpreter automatically; see its comments)
+source .venv/bin/activate
+python scripts/seed.py
+locust -f locustfile.py --host http://localhost:28000
+# open http://localhost:8089, set user count / spawn rate, Start
+# when done:
+bash scripts/stack-down.sh
+```
+
+## How it's built
+
+- **`docker-compose.load.yml`** — standalone `db` + `api`, `api` run under
+  `coverage run --branch` instead of plain `uvicorn` (no `--reload`: a
+  reloading subprocess would fragment coverage.py's data file, and reload's
+  file-watching overhead would skew latency numbers anyway).
+- **`scripts/seed.py`** — logs in as a seeded admin (test-mode Google
+  credential, same trick as `services/e2e`), creates parking lots +
+  devices through the real API, and writes `seed-data.json` for
+  `locustfile.py` to read. Configurable via `SEED_PARKING_LOT_COUNT` /
+  `SEED_DEVICES_PER_LOT` / `SEED_GENERAL_USER_COUNT` (defaults: 10 lots × 3
+  devices = 30 devices, 10 manager-console users).
+- **`locustfile.py`** — four `HttpUser` classes (`DeviceUser`,
+  `PublicViewerUser`, `ManagerUser`, `AdminConsoleUser`), weighted so the
+  simulated traffic mix roughly matches reality (many devices, moderate
+  viewer polling, fewer manager/admin sessions). Each class spends a small
+  slice of its tasks on requests *expected* to fail (bad API key, wrong
+  email format, deleting a parking lot that still has a device, ...) so
+  those error-handling branches run under load too, not just the happy
+  path — each such task uses Locust's `catch_response` to mark the expected
+  status as a success, so it doesn't show up as a real failure in the
+  report.
+- **`scripts/report.py`** — prints backend coverage (statements/branches)
+  plus Locust's request-stats table. Exits non-zero if there were
+  *unexpected* request failures or either report is missing.
+
+## Interpreting results
+
+- **The DB connection pool is a likely first bottleneck.**
+  `services/api/app/database.py` creates its SQLAlchemy engine with no
+  explicit pool sizing, i.e. the default `QueuePool` (5 connections + 10
+  overflow = 15 max) behind a single `uvicorn` worker process — the same
+  topology the dev and E2E stacks run, and what this load test deliberately
+  doesn't change (see the comment in `docker-compose.load.yml`). Expect
+  request queueing/latency growth once concurrent in-flight DB-touching
+  requests exceed ~15; if that's the actual bottleneck you're trying to
+  measure past, that's a change to `services/api`, not this suite.
+- **Coverage here is informational, not a gate.** Unlike `services/e2e`
+  (which fails below 100%), a load test's pass/fail signal is request
+  failures — coverage is a side effect of running realistic traffic, useful
+  for spotting whole endpoints or branches this suite doesn't touch, but
+  100% isn't the goal (that's what `services/e2e` and `services/api/tests`
+  are for). A few backend branches are essentially unreachable from here on
+  purpose — e.g. `health.py`'s DB-down path, or malformed-JWT decode errors
+  in test mode — and that's expected, not a suite bug.
