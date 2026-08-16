@@ -120,6 +120,36 @@ bash scripts/stack-down.sh
   failures — coverage is a side effect of running realistic traffic, useful
   for spotting whole endpoints or branches this suite doesn't touch, but
   100% isn't the goal (that's what `services/e2e` and `services/api/tests`
-  are for). A few backend branches are essentially unreachable from here on
-  purpose — e.g. `health.py`'s DB-down path, or malformed-JWT decode errors
-  in test mode — and that's expected, not a suite bug.
+  are for). A default run typically lands around 99% statements / ~90%
+  branches; the remaining gaps are specific, known, and not worth chasing
+  further through this suite:
+  - `app/google_auth.py`'s real `google_id_token.verify_oauth2_token(...)`
+    call — only reached when `GOOGLE_AUTH_TEST_MODE` is off, which this
+    stack never runs with (a real Google network round-trip can't be
+    scripted end-to-end anyway).
+  - `app/google_auth.py`'s `label_from_email` format-mismatch `ValueError`
+    — defensive code for an email that already passed
+    `verify_google_id_token`'s own format check earlier in every real call
+    path; unreachable without calling the function directly, which nothing
+    in this suite (or the API) does.
+  - `app/main.py`'s `UnhandledExceptionMiddleware` catch-all — by design
+    only reached by a genuine unhandled exception (a raw DB error, say);
+    every path this suite's tasks can construct through valid JSON either
+    succeeds or hits one of the app's own `DomainError` subclasses instead.
+  - `app/routers/health.py`'s DB-down branch — would require breaking the
+    DB connection mid-request, which isn't something a load test should do
+    to itself mid-run.
+  - `app/usecases/admin_user_usecase.py`'s "can't delete the last admin"
+    guard — reachable in principle, but only by temporarily leaving the
+    seed admin unable to log in, which would spuriously fail every *other*
+    concurrent `AdminConsoleUser`'s login for the rest of the run. Not
+    worth the collateral damage in a suite where many virtual users share
+    one database.
+  - `app/usecases/auth_usecase.py`'s "user not found" branch in `refresh`
+    (record exists, owning user doesn't) — turned out to be dead code:
+    `admin_refresh_tokens.user_id` is `ON DELETE CASCADE`
+    (`app/models/admin_refresh_token.py`), so deleting a user deletes their
+    refresh token row with it. `locustfile.py`'s
+    `refresh_after_user_deleted` task exists specifically to keep proving
+    this — if that cascade were ever removed, the task would start
+    reproducing an orphaned-token 500 instead of a clean 401.

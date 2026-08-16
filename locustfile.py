@@ -29,6 +29,7 @@ import random
 import threading
 import uuid
 
+import requests
 from locust import HttpUser, task, between
 
 from locust_common import (
@@ -409,6 +410,16 @@ class AdminConsoleUser(HttpUser):
         )
 
     @task(1)
+    def reset_missing_lot(self):
+        """Exercises ParkingLotUsecase.reset_count's 404 branch."""
+        with self.client.post(
+            "/api/v1/parking-lots/999999999/reset",
+            json={"count": 1, "target": "current"}, headers=self.auth_headers,
+            name="/api/v1/parking-lots/[id]/reset [missing]", catch_response=True,
+        ) as res:
+            _expect_status(res, 404)
+
+    @task(1)
     def reset_all(self):
         target = random.choice(["current", "system"])
         self.client.post(
@@ -426,6 +437,13 @@ class AdminConsoleUser(HttpUser):
         )
         if create_res.ok:
             device_id = create_res.json()["id"]
+            # A brand-new device has never sent a heartbeat/event yet —
+            # exercises DeviceUsecase.is_online's last_seen_at-is-None
+            # branch, which the seeded pool (already pinged by DeviceUser
+            # within the first tick or two) essentially never hits.
+            self.client.get(
+                f"/api/v1/devices/{device_id}", headers=self.auth_headers, name="/api/v1/devices/[id]",
+            )
             self.client.delete(
                 f"/api/v1/devices/{device_id}", headers=self.auth_headers, name="/api/v1/devices/[id] [delete]",
             )
@@ -483,6 +501,50 @@ class AdminConsoleUser(HttpUser):
             name="/api/v1/admin-users [create, conflict]", catch_response=True,
         ) as res:
             _expect_status(res, 409)
+
+    @task(1)
+    def refresh_after_user_deleted(self):
+        """Deletes an admin whose refresh cookie is still live, then tries
+        to use it. Originally aimed at AuthUsecase.refresh's "user not
+        found" branch (record exists, owning user doesn't) — but
+        admin_refresh_tokens.user_id is ON DELETE CASCADE (see
+        app/models/admin_refresh_token.py), so deleting the user deletes
+        their refresh token row too. That branch is therefore dead code
+        under the current schema (unreachable through the API, confirmed
+        empirically here rather than assumed — see README.md), and this
+        instead lands on the "record is None" branch, same as
+        refresh_with_forged_cookie. Kept as a real regression check: if
+        that cascade were ever dropped, this would start failing instead of
+        the API 500ing on an orphaned row. The temp admin's login goes
+        through a bare `requests.post`, not self.client, so its Set-Cookie
+        never overwrites this Locust user's own session cookie jar."""
+        suffix = "".join(random.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6))
+        temp_email = f"88.z.rm{suffix}.nutfes@gmail.com"
+        create_res = self.client.post(
+            "/api/v1/admin-users", json={"email": temp_email}, headers=self.auth_headers,
+            name="/api/v1/admin-users [create]",
+        )
+        if not create_res.ok:
+            return
+        temp_user_id = create_res.json()["id"]
+
+        login_res = requests.post(
+            f"{API_URL}/api/v1/auth/google", json={"id_token": fake_google_credential(temp_email)},
+        )
+        temp_refresh_cookie = login_res.cookies.get("trapa_admin_rt") if login_res.ok else None
+
+        self.client.delete(
+            f"/api/v1/admin-users/{temp_user_id}", headers=self.auth_headers,
+            name="/api/v1/admin-users/[id] [delete]",
+        )
+
+        if temp_refresh_cookie is None:
+            return
+        with self.client.post(
+            "/api/v1/auth/refresh", cookies={"trapa_admin_rt": temp_refresh_cookie},
+            name="/api/v1/auth/refresh [user deleted]", catch_response=True,
+        ) as res:
+            _expect_status(res, 401)
 
     @task(1)
     def delete_missing_admin_user(self):
@@ -598,6 +660,16 @@ class AdminConsoleUser(HttpUser):
         ) as res:
             _expect_status(res, 401)
         self._login(SEED_ADMIN_EMAIL)
+
+    @task(1)
+    def logout_without_cookie(self):
+        """Exercises AuthUsecase.logout's no-op early return (no cookie to
+        revoke) — a bare requests.post (not self.client) so this Locust
+        user's own session cookie doesn't get attached and defeat the point.
+        Always 204: logout is deliberately idempotent/side-effect-free
+        either way, so there's nothing for _expect_status to check beyond
+        "didn't 500"."""
+        requests.post(f"{API_URL}/api/v1/auth/logout")
 
     @task(1)
     def refresh_with_forged_cookie(self):
