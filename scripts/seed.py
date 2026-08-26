@@ -23,6 +23,11 @@ from locust_common import API_PREFIX, SEED_ADMIN_EMAIL, SEED_DATA_PATH, fake_goo
 
 PARKING_LOT_COUNT = int(os.environ.get("SEED_PARKING_LOT_COUNT", "10"))
 DEVICES_PER_LOT = int(os.environ.get("SEED_DEVICES_PER_LOT", "3"))
+# Total device count, distributed round-robin starting from lot 0 — takes
+# over from DEVICES_PER_LOT when set, for scenarios where devices aren't
+# evenly spread across lots (e.g. only one lot actually has hardware
+# installed, unlike the uniform-per-lot default below).
+DEVICE_COUNT_OVERRIDE = os.environ.get("SEED_DEVICE_COUNT")
 GENERAL_USER_COUNT = int(os.environ.get("SEED_GENERAL_USER_COUNT", "10"))
 
 RUN_SUFFIX = uuid.uuid4().hex[:8]
@@ -76,10 +81,17 @@ def main() -> None:
     print(f"==> Created {len(lots)} parking lots")
 
     devices = []
-    for lot in lots:
-        for i in range(DEVICES_PER_LOT):
-            device = create_device(token, lot["id"], f"{lot['id']}-{i}")
+    if DEVICE_COUNT_OVERRIDE is not None:
+        total_devices = int(DEVICE_COUNT_OVERRIDE)
+        for i in range(total_devices):
+            lot = lots[i % len(lots)]
+            device = create_device(token, lot["id"], i)
             devices.append(device)
+    else:
+        for lot in lots:
+            for i in range(DEVICES_PER_LOT):
+                device = create_device(token, lot["id"], f"{lot['id']}-{i}")
+                devices.append(device)
     print(f"==> Created {len(devices)} devices")
 
     # Give ~1 in 3 devices a command already queued, so heartbeat/ack

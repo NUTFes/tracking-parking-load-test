@@ -51,6 +51,27 @@ LOCUST_USERS=200 LOCUST_SPAWN_RATE=20 LOCUST_RUN_TIME=10m bash scripts/run-load-
 | `LOCUST_SPAWN_RATE` | `5` | Users started per second when ramping up |
 | `LOCUST_RUN_TIME` | `3m` | How long to sustain load once fully ramped |
 
+By default the four classes share `LOCUST_USERS` proportionally by
+`weight` (a generic traffic-mix approximation). To instead model a
+specific real headcount (e.g. "6 manager tabs, 1 admin, 10 public
+viewers"), pin each class to an exact count — 0 (the default) means "not
+fixed, use weight" as before. When every class is pinned, set
+`LOCUST_USERS` to their sum so there's no unassigned remainder:
+
+| Env var | Default | Class |
+|---|---|---|
+| `LOCUST_DEVICE_COUNT` | `0` | `DeviceUser` |
+| `LOCUST_VIEWER_COUNT` | `0` | `PublicViewerUser` |
+| `LOCUST_MANAGER_COUNT` | `0` | `ManagerUser` |
+| `LOCUST_ADMIN_COUNT` | `0` | `AdminConsoleUser` |
+
+```bash
+SEED_PARKING_LOT_COUNT=7 SEED_DEVICE_COUNT=1 SEED_GENERAL_USER_COUNT=6 \
+LOCUST_DEVICE_COUNT=1 LOCUST_VIEWER_COUNT=10 LOCUST_MANAGER_COUNT=6 LOCUST_ADMIN_COUNT=1 \
+LOCUST_USERS=18 LOCUST_SPAWN_RATE=18 \
+bash scripts/run-load-test.sh
+```
+
 ### Interactive mode
 
 To drive the load manually and watch it live (Locust's web UI), start the
@@ -81,7 +102,10 @@ bash scripts/stack-down.sh
   devices through the real API, and writes `seed-data.json` for
   `locustfile.py` to read. Configurable via `SEED_PARKING_LOT_COUNT` /
   `SEED_DEVICES_PER_LOT` / `SEED_GENERAL_USER_COUNT` (defaults: 10 lots × 3
-  devices = 30 devices, 10 manager-console users).
+  devices = 30 devices, 10 manager-console users). `SEED_DEVICE_COUNT`
+  overrides `SEED_DEVICES_PER_LOT` with an exact total instead, placed
+  round-robin starting from lot 0 — for an uneven real layout (e.g. only
+  one of several lots actually has hardware installed).
 - **`locustfile.py`** — four `HttpUser` classes (`DeviceUser`,
   `PublicViewerUser`, `ManagerUser`, `AdminConsoleUser`), weighted so the
   simulated traffic mix roughly matches reality (many devices, moderate

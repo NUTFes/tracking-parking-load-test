@@ -25,6 +25,7 @@ exist — run via scripts/run-load-test.sh rather than invoking `locust`
 directly unless you've seeded by hand.
 """
 import itertools
+import os
 import random
 import threading
 import uuid
@@ -53,6 +54,16 @@ _device_cycle = itertools.cycle(_devices)
 _general_user_index_lock = threading.Lock()
 _general_user_index_cycle = itertools.cycle(range(_general_user_count))
 
+# Exact headcount per class instead of weight-based ratios, for scenarios
+# that model a specific real turnout (e.g. "6 manager tabs open, 1 admin, 10
+# public viewers") rather than a generic traffic mix. 0 (the default) means
+# "not fixed" — Locust falls back to that class's `weight` for its share of
+# the remaining pool, unchanged from before these existed.
+DEVICE_USER_FIXED_COUNT = int(os.environ.get("LOCUST_DEVICE_COUNT", "0"))
+PUBLIC_VIEWER_FIXED_COUNT = int(os.environ.get("LOCUST_VIEWER_COUNT", "0"))
+MANAGER_FIXED_COUNT = int(os.environ.get("LOCUST_MANAGER_COUNT", "0"))
+ADMIN_CONSOLE_FIXED_COUNT = int(os.environ.get("LOCUST_ADMIN_COUNT", "0"))
+
 COMMAND_TYPES = ["restart", "start_counting", "stop_counting"]
 
 
@@ -74,6 +85,19 @@ def _random_device() -> dict:
     return random.choice(_devices)
 
 
+# Lot ids that actually have a device — not necessarily every seeded lot:
+# SEED_DEVICE_COUNT (services/load-test/scripts/seed.py) can place devices
+# on only some of the seeded lots (e.g. a real deployment where just one of
+# several physical spots has hardware installed), unlike the default
+# every-lot-gets-some-devices seeding.
+_lot_ids_with_devices = {d["parking_lot_id"] for d in _devices}
+_lots_with_devices = [lot for lot in _parking_lots if lot["id"] in _lot_ids_with_devices]
+
+
+def _random_lot_with_device() -> dict:
+    return random.choice(_lots_with_devices)
+
+
 def _expect_status(response, expected: int) -> None:
     if response.status_code == expected:
         response.success()
@@ -88,6 +112,7 @@ class DeviceUser(HttpUser):
 
     host = API_URL
     weight = 10
+    fixed_count = DEVICE_USER_FIXED_COUNT
     wait_time = between(1, 3)
 
     def on_start(self):
@@ -179,6 +204,7 @@ class PublicViewerUser(HttpUser):
 
     host = API_URL
     weight = 6
+    fixed_count = PUBLIC_VIEWER_FIXED_COUNT
     wait_time = between(2, 5)
 
     @task(5)
@@ -207,6 +233,7 @@ class ManagerUser(HttpUser):
 
     host = API_URL
     weight = 3
+    fixed_count = MANAGER_FIXED_COUNT
     wait_time = between(2, 6)
 
     def on_start(self):
@@ -272,6 +299,7 @@ class AdminConsoleUser(HttpUser):
 
     host = API_URL
     weight = 1
+    fixed_count = ADMIN_CONSOLE_FIXED_COUNT
     wait_time = between(1, 4)
 
     def on_start(self):
@@ -464,10 +492,15 @@ class AdminConsoleUser(HttpUser):
 
     @task(1)
     def delete_lot_with_device_conflict(self):
-        """Every seeded lot has at least one device — exercises
+        """Targets a lot that actually has a device (not just any random
+        seeded lot — see _random_lot_with_device, needed since
+        SEED_DEVICE_COUNT can leave most lots device-free) — exercises
         ParkingLotUsecase.delete_parking_lot's 409 branch, which a real
-        admin console would only hit by mistake."""
-        lot = _random_lot()
+        admin console would only hit by mistake. Picking a device-free lot
+        here would actually delete one of the shared seeded lots instead of
+        hitting the conflict, breaking every other concurrent user still
+        referencing it for the rest of the run."""
+        lot = _random_lot_with_device()
         with self.client.delete(
             f"/api/v1/parking-lots/{lot['id']}", headers=self.auth_headers,
             name="/api/v1/parking-lots/[id] [delete, conflict]", catch_response=True,
@@ -683,3 +716,43 @@ class AdminConsoleUser(HttpUser):
             name="/api/v1/auth/refresh [forged cookie]", catch_response=True,
         ) as res:
             _expect_status(res, 401)
+
+
+# --- Optional step-load shape for capacity testing -------------------------
+# Holds DeviceUser/ManagerUser/AdminConsoleUser at their realistic fixed
+# headcounts (same LOCUST_DEVICE_COUNT/LOCUST_MANAGER_COUNT/LOCUST_ADMIN_COUNT
+# as a normal run) and steps PublicViewerUser up through a list of target
+# counts, holding each for a fixed duration — public-viewer traffic is the
+# one class whose real-world headcount is genuinely unbounded (anyone at the
+# event can open the page), so it's the one worth finding a ceiling for.
+#
+# Only defined when LOCUST_STEP_LOAD is set, since a LoadTestShape present
+# in the file makes Locust ignore --users/--spawn-rate/--run-time entirely
+# — scripts/run-load-test.sh's plain fixed-level runs must not pick this up.
+# Run via scripts/run-step-load-test.sh instead. See README.md.
+if os.environ.get("LOCUST_STEP_LOAD"):
+    from locust import LoadTestShape
+
+    _STEP_VIEWER_COUNTS = [
+        int(x) for x in os.environ.get("LOCUST_STEP_VIEWER_COUNTS", "10,25,50,100,200,400,800").split(",")
+    ]
+    _STEP_STAGE_SECONDS = int(os.environ.get("LOCUST_STEP_STAGE_SECONDS", "60"))
+    _STEP_SPAWN_RATE = int(os.environ.get("LOCUST_STEP_SPAWN_RATE", "20"))
+    # PublicViewerUser must NOT also have a fixed_count set (leave
+    # LOCUST_VIEWER_COUNT unset) — it needs to be the one weighted class
+    # left to absorb this shape's growing target above the fixed baseline.
+    _STEP_FIXED_BASELINE = DEVICE_USER_FIXED_COUNT + MANAGER_FIXED_COUNT + ADMIN_CONSOLE_FIXED_COUNT
+
+    class StepViewerLoadShape(LoadTestShape):
+        """Stage i (0-indexed) runs from i*_STEP_STAGE_SECONDS to
+        (i+1)*_STEP_STAGE_SECONDS, targeting _STEP_VIEWER_COUNTS[i] viewers
+        plus the fixed device/manager/admin baseline. Ends the run (returns
+        None) once every stage has been held."""
+
+        def tick(self):
+            run_time = self.get_run_time()
+            stage_index = int(run_time // _STEP_STAGE_SECONDS)
+            if stage_index >= len(_STEP_VIEWER_COUNTS):
+                return None
+            viewer_count = _STEP_VIEWER_COUNTS[stage_index]
+            return (viewer_count + _STEP_FIXED_BASELINE, _STEP_SPAWN_RATE)
