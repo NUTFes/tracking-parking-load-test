@@ -144,14 +144,16 @@ class DeviceUser(HttpUser):
     @task(3)
     def entry_event(self):
         self.client.post(
-            "/api/v1/events", json={"event_type": "entry", "detected_at": now_iso()},
+            "/api/v1/events",
+            json={"request_id": str(uuid.uuid4()), "event_type": "entry", "detected_at": now_iso()},
             headers=self.headers, name="/api/v1/events [entry]",
         )
 
     @task(2)
     def exit_event(self):
         self.client.post(
-            "/api/v1/events", json={"event_type": "exit", "detected_at": now_iso()},
+            "/api/v1/events",
+            json={"request_id": str(uuid.uuid4()), "event_type": "exit", "detected_at": now_iso()},
             headers=self.headers, name="/api/v1/events [exit]",
         )
 
@@ -183,7 +185,7 @@ class DeviceUser(HttpUser):
         skips entirely."""
         self.client.post(
             "/api/v1/events",
-            json={"event_type": "entry", "detected_at": now_iso() + "+09:00"},
+            json={"request_id": str(uuid.uuid4()), "event_type": "entry", "detected_at": now_iso() + "+09:00"},
             headers=self.headers, name="/api/v1/events [entry, tz-aware]",
         )
 
